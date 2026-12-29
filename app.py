@@ -8,7 +8,15 @@ st.set_page_config(page_title="나만의 AI 주식 비서", page_icon="📈", la
 st.title("📈 나만의 AI 주식 분석 & 시뮬레이션")
 st.caption("국장(코스피200+코스닥150) / 미장(S&P500+나스닥100) 우량주 기반")
 
-# 2. 사이드바: Gemini API 키 설정 (Streamlit Secrets 또는 직접 입력)
+# ⭐ AI 모델 우선순위 리스트 (위에서부터 순서대로 시도, 실패 시 다음 모델로 자동 전환)
+MODEL_PRIORITY = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.0-flash",
+    "gemini-2.5-pro",
+]
+
+# 2. 사이드바: Gemini API 키 설정
 with st.sidebar:
     st.header("⚙️ 설정")
     api_key = st.secrets.get("GEMINI_API_KEY", "") if "GEMINI_API_KEY" in st.secrets else ""
@@ -16,8 +24,12 @@ with st.sidebar:
         api_key = st.text_input("Gemini API 키 입력", type="password", help="Google AI Studio에서 발급받은 키를 입력하세요.")
     else:
         st.success("API 키가 안전하게 연결되었습니다.")
+    
+    st.caption("현재 적용된 AI 우선순위:")
+    for idx, m in enumerate(MODEL_PRIORITY, 1):
+        st.caption(f"{idx}. `{m}`")
 
-# 제미나이 기업 분석 함수 (실시간 구글 검색 연동)
+# 제미나이 기업 분석 함수 (우선순위 자동 전환 + 실시간 구글 검색)
 def analyze_company(company_name: str, market: str, key: str):
     client = genai.Client(api_key=key)
     prompt = f"""
@@ -29,14 +41,24 @@ def analyze_company(company_name: str, market: str, key: str):
     3. **최근 핵심 이슈 (최근 1~3개월)**: 주가에 영향을 준 뉴스, 실적, 호재/악재 요약 (날짜 포함)
     4. **우량주 체크**: 코스피200/코스닥150(국장) 또는 S&P500/나스닥100(미장) 해당 여부 및 변동성 주의 여부
     """
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())]
-        ),
-    )
-    return response.text
+    
+    errors = []
+    for model_name in MODEL_PRIORITY:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())]
+                ),
+            )
+            return response.text, model_name
+        except Exception as e:
+            errors.append(f"[{model_name}] {e}")
+            continue
+            
+    # 모든 모델이 실패했을 때만 에러 발생
+    raise RuntimeError("모든 AI 모델 호출에 실패했습니다:\n" + "\n".join(errors))
 
 # 3. 최상위 탭 분리 (국장 / 미장)
 tab_kr, tab_us = st.tabs(["🇰🇷 국장 (KR)", "🇺🇸 미장 (US)"])
@@ -54,10 +76,11 @@ with tab_kr:
         else:
             with st.spinner(f"'{kr_query}' 최신 정보를 검색하고 분석 중입니다..."):
                 try:
-                    result = analyze_company(kr_query, "한국 증시(코스피/코스닥)", api_key)
+                    result, used_model = analyze_company(kr_query, "한국 증시(코스피/코스닥)", api_key)
+                    st.caption(f"✅ 응답 모델: `{used_model}`")
                     st.markdown(result)
                 except Exception as e:
-                    st.error(f"분석 중 오류가 발생했습니다: {e}")
+                    st.error(f"분석 중 오류가 발생했습니다:\n{e}")
 
     st.divider()
     st.subheader("🤖 AI 3종 시뮬레이션 (단타 / 중기⭐ / 장기)")
@@ -80,10 +103,11 @@ with tab_us:
         else:
             with st.spinner(f"'{us_query}' 최신 미국 증시 정보를 검색하고 분석 중입니다..."):
                 try:
-                    result = analyze_company(us_query, "미국 증시(나스닥/뉴욕증시)", api_key)
+                    result, used_model = analyze_company(us_query, "미국 증시(나스닥/뉴욕증시)", api_key)
+                    st.caption(f"✅ 응답 모델: `{used_model}`")
                     st.markdown(result)
                 except Exception as e:
-                    st.error(f"분석 중 오류가 발생했습니다: {e}")
+                    st.error(f"분석 중 오류가 발생했습니다:\n{e}")
 
     st.divider()
     st.subheader("🤖 AI 3종 시뮬레이션 (미장)")
