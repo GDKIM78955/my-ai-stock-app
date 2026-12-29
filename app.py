@@ -1,7 +1,10 @@
+import json
+import re
 import time
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import streamlit as st
 import yfinance as yf
@@ -14,7 +17,7 @@ st.set_page_config(page_title="나만의 AI 주식 비서", page_icon="📈", la
 st.title("📈 나만의 AI 주식 분석 & 시뮬레이션")
 st.caption("국장(코스피200+코스닥150) / 미장(S&P500+나스닥100) 우량주 기반")
 
-# 기본 우선순위 (신호 테스트 전 초기값)
+# 기본 AI 모델 우선순위
 DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
@@ -22,25 +25,58 @@ DEFAULT_MODELS = [
     "gemini-2.5-pro",
 ]
 
-# 주요 국장 대표 종목 빠른 매핑 (종목명만 쳐도 차트가 바로 뜨도록 지원)
-KR_TICKER_MAP = {
-    "삼성전자": "005930.KS", "sk하이닉스": "000660.KS", "하이닉스": "000660.KS",
-    "lg에너지솔루션": "373220.KS", "현대차": "005380.KS", "기아": "000270.KS",
-    "셀트리온": "068270.KS", "kb금융": "105560.KS", "신한지주": "055550.KS",
-    "포스코홀딩스": "005490.KS", "네이버": "035420.KS", "naver": "035420.KS",
-    "카카오": "035720.KS", "한화에어로스페이스": "012450.KS", "삼성바이오로직스": "207940.KS",
-    "두산에너빌리티": "034020.KS", "hd현대중공업": "329180.KS", "에코프로비엠": "247540.KQ",
-    "에코프로": "086520.KQ", "알테오젠": "196170.KQ", "hlb": "028300.KQ",
+# 국장 대표 우량주 풀 (코스피200 + 코스닥150 핵심)
+KR_UNIVERSE = {
+    "삼성전자": "005930.KS", "SK하이닉스": "000660.KS", "현대차": "005380.KS",
+    "기아": "000270.KS", "한화에어로스페이스": "012450.KS", "HD현대중공업": "329180.KS",
+    "KB금융": "105560.KS", "셀트리온": "068270.KS", "NAVER": "035420.KS",
+    "삼성바이오로직스": "207940.KS", "두산에너빌리티": "034020.KS", "알테오젠": "196170.KQ",
 }
 
+# 미장 대표 우량주 풀 (S&P500 + 나스닥100 핵심)
+US_UNIVERSE = {
+    "엔비디아 (NVDA)": "NVDA", "애플 (AAPL)": "AAPL", "마이크로소프트 (MSFT)": "MSFT",
+    "아마존 (AMZN)": "AMZN", "구글 (GOOGL)": "GOOGL", "메타 (META)": "META",
+    "테슬라 (TSLA)": "TSLA", "브로드컴 (AVGO)": "AVGO", "일라이릴리 (LLY)": "LLY",
+    "JP모건 (JPM)": "JPM", "팔란티어 (PLTR)": "PLTR", "코스트코 (COST)": "COST",
+}
+
+# 빠른 검색용 매핑
+KR_TICKER_MAP = {k.lower().replace(" ", ""): v for k, v in KR_UNIVERSE.items()}
+KR_TICKER_MAP.update({
+    "하이닉스": "000660.KS", "네이버": "035420.KS", "카카오": "035720.KS",
+    "포스코홀딩스": "005490.KS", "lg에너지솔루션": "373220.KS", "에코프로비엠": "247540.KQ",
+    "에코프로": "086520.KQ", "신한지주": "055550.KS", "hlb": "028300.KQ",
+})
+
+# 세션 상태 초기화
 if "model_priority" not in st.session_state:
     st.session_state["model_priority"] = DEFAULT_MODELS
 if "ping_results" not in st.session_state:
     st.session_state["ping_results"] = []
 
+def init_sim_state():
+    if "sim_data" not in st.session_state:
+        st.session_state["sim_data"] = {
+            "KR": {
+                "단타": {"seed": 5_000_000, "cash": 5_000_000, "holdings": {}},
+                "중기⭐": {"seed": 10_000_000, "cash": 10_000_000, "holdings": {}},
+                "장기": {"seed": 10_000_000, "cash": 10_000_000, "holdings": {}},
+                "logs": [],
+            },
+            "US": {
+                "단타": {"seed": 4000.0, "cash": 4000.0, "holdings": {}},
+                "중기⭐": {"seed": 7000.0, "cash": 7000.0, "holdings": {}},
+                "장기": {"seed": 7000.0, "cash": 7000.0, "holdings": {}},
+                "logs": [],
+            },
+        }
 
-# ⭐ 1. 무료 실시간 구글 뉴스 RSS 수집 함수 (429 에러 없음)
-def fetch_google_news(query: str, market: str, max_items: int = 6):
+init_sim_state()
+
+
+# ⭐ 1. 무료 실시간 구글 뉴스 RSS 수집
+def fetch_google_news(query: str, market: str, max_items: int = 5):
     try:
         if market == "KR":
             q = urllib.parse.quote(f"{query} 주가 OR 실적")
@@ -66,28 +102,24 @@ def fetch_google_news(query: str, market: str, max_items: int = 6):
         return []
 
 
-# ⭐ 2. 실제 주가 & 6개월 차트 데이터 수집 함수 (yfinance)
+# ⭐ 2. 실제 주가 & 6개월 차트 수집 (yfinance)
 def fetch_stock_chart(query: str, market: str):
     q_clean = query.strip()
     ticker_symbol = None
 
     if market == "KR":
-        # 6자리 숫자 코드인 경우
         if q_clean.isdigit() and len(q_clean) == 6:
             for suffix in [".KS", ".KQ"]:
                 hist = yf.Ticker(q_clean + suffix).history(period="6mo")
                 if not hist.empty:
                     return q_clean + suffix, hist
-        # 대표 종목 매핑 확인
         mapped = KR_TICKER_MAP.get(q_clean.lower().replace(" ", ""))
         if mapped:
             ticker_symbol = mapped
     else:
-        # 미장은 영문 티커(예: NVDA, AAPL) 우선 시도
         if q_clean.isascii():
             ticker_symbol = q_clean.upper()
 
-    # 매핑에 없으면 yfinance 검색 기능 시도
     if not ticker_symbol:
         try:
             search_res = yf.Search(q_clean, max_results=3).quotes
@@ -107,19 +139,31 @@ def fetch_stock_chart(query: str, market: str):
     return None, None
 
 
-# ⭐ 3. 단일 모델 신호(응답 속도) 테스트 함수
+# ⭐ 3. AI 모델 호출 공통 함수 (우선순위 자동 전환)
+def call_gemini(prompt: str, key: str):
+    client = genai.Client(api_key=key)
+    errors = []
+    for model_name in st.session_state["model_priority"]:
+        try:
+            response = client.models.generate_content(model=model_name, contents=prompt)
+            return response.text, model_name
+        except Exception as e:
+            errors.append(f"[{model_name}] {e}")
+            continue
+    raise RuntimeError("모든 AI 모델 호출 실패:\n" + "\n".join(errors))
+
+
+# ⭐ 4. 전체 제미나이 모델 병렬 신호 테스트
 def ping_single_model(model_name: str, key: str):
     start = time.time()
     try:
         client = genai.Client(api_key=key)
         client.models.generate_content(model=model_name, contents="hi")
-        elapsed = round(time.time() - start, 2)
-        return {"model": model_name, "status": "🟢 성공", "time": elapsed}
+        return {"model": model_name, "status": "🟢 성공", "time": round(time.time() - start, 2)}
     except Exception:
         return {"model": model_name, "status": "🔴 실패", "time": 999.0}
 
 
-# ⭐ 4. 사용 가능한 전체 제미나이 모델 병렬 신호 테스트
 def run_all_models_ping(key: str):
     client = genai.Client(api_key=key)
     candidates = []
@@ -143,18 +187,12 @@ def run_all_models_ping(key: str):
     return results
 
 
-# ⭐ 5. 제미나이 기업 분석 함수 (수집된 실시간 뉴스를 프롬프트에 직접 주입)
+# ⭐ 5. 기업 요약 분석 함수
 def analyze_company(company_name: str, market_label: str, news_items: list, key: str):
-    client = genai.Client(api_key=key)
-
-    if news_items:
-        news_text = "\n".join([f"- [{n['date']}] {n['title']}" for n in news_items])
-    else:
-        news_text = "(수집된 최신 뉴스 없음 - 보유 지식으로 요약)"
-
+    news_text = "\n".join([f"- [{n['date']}] {n['title']}" for n in news_items]) if news_items else "(수집된 최신 뉴스 없음)"
     prompt = f"""
     너는 전문 주식 애널리스트야. 사용자가 '{market_label}'의 '{company_name}'에 대해 분석을 요청했어.
-    아래 [실시간 수집된 최신 뉴스]를 반드시 반영해서 4가지 항목을 깔끔하게 한국어로 정리해 줘.
+    아래 [실시간 수집된 최신 뉴스]를 반영해 4가지 항목을 깔끔하게 한국어로 정리해 줘.
 
     [실시간 수집된 최신 뉴스]
     {news_text}
@@ -162,23 +200,113 @@ def analyze_company(company_name: str, market_label: str, news_items: list, key:
     [작성 항목]
     1. **기업 한 줄 요약**: 무엇으로 돈을 버는 회사인지 초보자도 이해하기 쉽게
     2. **주력 제품 및 서비스**: 핵심 매출원 2~3가지
-    3. **최근 핵심 이슈 (실시간 뉴스 기반)**: 위 뉴스들을 종합해 최근 호재/악재 및 주가 영향 요약
-    4. **우량주 체크**: 코스피200/코스닥150(국장) 또는 S&P500/나스닥100(미장) 해당 여부 및 투자 시 주의점
+    3. **최근 핵심 이슈 (실시간 뉴스 기반)**: 최근 호재/악재 및 주가 영향 요약
+    4. **우량주 체크**: 코스피200/코스닥150(국장) 또는 S&P500/나스닥100(미장) 해당 여부 및 주의점
+    """
+    return call_gemini(prompt, key)
+
+
+# ⭐ 6. AI 3종 시뮬레이션 매매 판단 함수 (JSON 반환)
+def run_ai_simulation_step(market_code: str, strategy: str, stock_name: str, ticker: str, key: str):
+    hist = yf.Ticker(ticker).history(period="1mo")
+    if hist.empty:
+        raise ValueError(f"{stock_name}({ticker})의 실제 주가를 불러오지 못했습니다.")
+
+    current_price = float(hist["Close"].iloc[-1])
+    price_5d_ago = float(hist["Close"].iloc[-5]) if len(hist) >= 5 else current_price
+    change_5d = ((current_price - price_5d_ago) / price_5d_ago) * 100
+
+    news_items = fetch_google_news(stock_name.split(" (")[0], market_code, max_items=4)
+    news_text = "\n".join([f"- {n['title']}" for n in news_items]) if news_items else "최신 뉴스 없음"
+
+    portfolio = st.session_state["sim_data"][market_code][strategy]
+    holding_qty = portfolio["holdings"].get(ticker, {}).get("qty", 0)
+    currency_unit = "원" if market_code == "KR" else "달러($)"
+
+    strategy_desc = {
+        "단타": "짧은 추세, 단기 수급, 최근 이슈 중심의 단기 스윙 전략",
+        "중기⭐": "실적 모멘텀, 산업 트렌드, 추세 기반의 중기 전략 (사용자가 실제 돈으로 똑같이 따라 투자할 실전 미러링 대상이므로 매우 보수적이고 구체적인 근거 필수)",
+        "장기": "기업 펀더멘털, 독점력, 장기 성장성 기반의 장기 적립/보유 전략",
+    }[strategy]
+
+    prompt = f"""
+    너는 '{strategy}' 전담 AI 펀드매니저야.
+    전략 성격: {strategy_desc}
+
+    [대상 종목 정보]
+    - 종목: {stock_name} ({ticker})
+    - 현재 실제 주가: {current_price:,.2f} {currency_unit} (최근 5거래일 등락률: {change_5d:+.2f}%)
+    - 현재 보유 수량: {holding_qty}주
+    - 현재 가용 예수금: {portfolio['cash']:,.2f} {currency_unit}
+    - 최신 뉴스:
+    {news_text}
+
+    위 정보를 바탕으로 지금 이 종목에 대해 '매수', '매도', '관망' 중 하나를 결정해 줘.
+    (보유 수량이 0주이면 '매도'는 선택하지 마.)
+
+    반드시 아래 JSON 형식으로만 답하고, 다른 설명이나 마크다운 기호는 넣지 마:
+    {{
+        "action": "매수" 또는 "매도" 또는 "관망",
+        "allocation_pct": 10에서 30 사이의 정수 (매수 시 시드 대비 추천 비중 %, 매도/관망이면 0),
+        "entry_reason": "진입/청산/관망에 대한 구체적 사유 (실적, 이슈, 추세 등 2~3문장)",
+        "target_price": 목표가 숫자 (매수/관망 시 현재가 대비 합리적 목표가, 숫자만),
+        "stop_loss_price": 손절가 숫자 (리스크 관리 손절 라인, 숫자만),
+        "risk_factors": "이 판단이 틀릴 수 있는 핵심 리스크/반론 1~2가지"
+    }}
     """
 
-    errors = []
-    for model_name in st.session_state["model_priority"]:
-        try:
-            response = client.models.generate_content(model=model_name, contents=prompt)
-            return response.text, model_name
-        except Exception as e:
-            errors.append(f"[{model_name}] {e}")
-            continue
+    raw_text, used_model = call_gemini(prompt, key)
+    # JSON 부분만 안전하게 추출
+    json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    if not json_match:
+        raise ValueError(f"AI 응답을 JSON으로 해석하지 못했습니다: {raw_text[:200]}")
 
-    raise RuntimeError("모든 AI 모델 호출에 실패했습니다:\n" + "\n".join(errors))
+    decision = json.loads(json_match.group())
+    action = decision.get("action", "관망")
+    alloc_pct = int(decision.get("allocation_pct", 0))
+
+    # 실제 가상 계좌 반영
+    qty_traded = 0
+    if action == "매수" and portfolio["cash"] >= current_price:
+        budget = min(portfolio["cash"], portfolio["seed"] * (max(alloc_pct, 10) / 100.0))
+        qty_traded = int(budget // current_price)
+        if qty_traded > 0:
+            cost = qty_traded * current_price
+            portfolio["cash"] -= cost
+            prev = portfolio["holdings"].get(ticker, {"name": stock_name, "qty": 0, "avg_price": 0.0})
+            total_qty = prev["qty"] + qty_traded
+            new_avg = ((prev["qty"] * prev["avg_price"]) + cost) / total_qty
+            portfolio["holdings"][ticker] = {"name": stock_name, "qty": total_qty, "avg_price": new_avg}
+        else:
+            action = "관망 (예수금 부족)"
+
+    elif action == "매도" and holding_qty > 0:
+        qty_traded = holding_qty
+        proceeds = qty_traded * current_price
+        portfolio["cash"] += proceeds
+        del portfolio["holdings"][ticker]
+
+    log_entry = {
+        "일시": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "전략": strategy,
+        "종목": stock_name,
+        "티커": ticker,
+        "판단": action,
+        "단가": round(current_price, 2),
+        "수량": qty_traded,
+        "비중(%)": alloc_pct if action == "매수" else 0,
+        "목표가": decision.get("target_price", 0),
+        "손절가": decision.get("stop_loss_price", 0),
+        "진입_청산_사유": decision.get("entry_reason", ""),
+        "리스크_요인": decision.get("risk_factors", ""),
+        "모델": used_model,
+        "실전미러링": False,
+    }
+    st.session_state["sim_data"][market_code]["logs"].insert(0, log_entry)
+    return log_entry
 
 
-# 2. 사이드바: API 키 & 신호 테스트 버튼
+# 2. 사이드바: API 키 & 신호 테스트
 with st.sidebar:
     st.header("⚙️ 설정 & AI 신호 테스트")
     api_key = st.secrets.get("GEMINI_API_KEY", "") if "GEMINI_API_KEY" in st.secrets else ""
@@ -201,7 +329,7 @@ with st.sidebar:
                         st.session_state["model_priority"] = working
                         st.success(f"총 {len(working)}개 모델 응답 확인! 속도순 적용 완료")
                     else:
-                        st.warning("응답한 모델이 없습니다. API 키를 확인해 주세요.")
+                        st.warning("응답한 모델이 없습니다.")
                 except Exception as e:
                     st.error(f"테스트 실패: {e}")
 
@@ -214,8 +342,9 @@ with st.sidebar:
         st.caption("현재 기본 우선순위 사용 중")
 
 
-# 공통 분석 화면 출력 함수
-def render_market_section(market_code: str, market_label: str, placeholder: str, currency: str):
+# 공통 시장 화면 렌더링 함수
+def render_market_tab(market_code: str, market_label: str, placeholder: str, currency: str, universe: dict):
+    # --- 섹션 1: 기업 요약 & 실시간 이슈·주가 ---
     st.subheader(f"🔍 {market_label} 기업 요약 & 실시간 이슈·주가")
     query = st.text_input(placeholder, key=f"{market_code}_search")
 
@@ -226,28 +355,17 @@ def render_market_section(market_code: str, market_label: str, placeholder: str,
             st.warning("종목명 또는 티커를 입력해 주세요.")
         else:
             with st.spinner(f"'{query}' 실시간 뉴스·주가 수집 및 AI 분석 중..."):
-                # 1) 실시간 뉴스 수집
                 news_items = fetch_google_news(query, market_code)
-                # 2) 실제 주가 차트 수집
                 ticker, hist = fetch_stock_chart(query, market_code)
 
-                # 주가 & 6개월 차트 출력
                 if hist is not None and not hist.empty:
                     last_close = hist["Close"].iloc[-1]
                     prev_close = hist["Close"].iloc[-2] if len(hist) > 1 else last_close
                     pct_change = ((last_close - prev_close) / prev_close) * 100
-
                     price_str = f"{last_close:,.0f}원" if currency == "KRW" else f"${last_close:,.2f}"
-                    st.metric(
-                        label=f"📊 {query} ({ticker}) 최근 종가",
-                        value=price_str,
-                        delta=f"{pct_change:+.2f}%",
-                    )
-                    st.line_chart(hist["Close"], height=250)
-                else:
-                    st.caption("💡 차트를 보려면 6자리 종목코드(예: 005930)나 영문 티커(예: NVDA)로 검색해 보세요.")
+                    st.metric(f"📊 {query} ({ticker}) 최근 종가", price_str, f"{pct_change:+.2f}%")
+                    st.line_chart(hist["Close"], height=230)
 
-                # 3) AI 요약 분석 출력
                 try:
                     result, used_model = analyze_company(query, market_label, news_items, api_key)
                     st.caption(f"✅ 응답 모델: `{used_model}` | 📰 반영된 실시간 뉴스: {len(news_items)}건")
@@ -255,41 +373,22 @@ def render_market_section(market_code: str, market_label: str, placeholder: str,
                 except Exception as e:
                     st.error(f"분석 중 오류가 발생했습니다:\n{e}")
 
-                # 4) 수집된 실시간 뉴스 원문 링크 펼치기
                 if news_items:
                     with st.expander(f"📰 실시간 수집된 뉴스 원문 보기 ({len(news_items)}건)"):
                         for n in news_items:
                             st.markdown(f"- [{n['title']}]({n['link']})  \n  *{n['date']}*")
 
-
-# 3. 최상위 탭 분리 (국장 / 미장)
-tab_kr, tab_us = st.tabs(["🇰🇷 국장 (KR)", "🇺🇸 미장 (US)"])
-
-with tab_kr:
-    render_market_section(
-        market_code="KR",
-        market_label="국장(코스피/코스닥)",
-        placeholder="종목명 또는 6자리 코드 입력 (예: 삼성전자, 한화에어로스페이스, 005930)",
-        currency="KRW",
-    )
     st.divider()
-    st.subheader("🤖 AI 3종 시뮬레이션 (단타 / 중기⭐ / 장기)")
-    col1, col2, col3 = st.columns(3)
-    col1.metric("단타 시뮬레이션", "5,000,000원", "0.0%")
-    col2.metric("중기⭐ (실전 미러링)", "10,000,000원", "0.0%")
-    col3.metric("장기 시뮬레이션", "10,000,000원", "0.0%")
-    st.info("다음 단계에서 실제 매매 판단과 중기⭐ 실전 미러링 상세 브리핑이 이곳에 연결됩니다.")
 
-with tab_us:
-    render_market_section(
-        market_code="US",
-        market_label="미장(나스닥/뉴욕증시)",
-        placeholder="영문 티커 또는 기업명 입력 (예: NVDA, AAPL, TSLA)",
-        currency="USD",
-    )
-    st.divider()
-    st.subheader("🤖 AI 3종 시뮬레이션 (미장)")
-    col1, col2, col3 = st.columns(3)
-    col1.metric("단타 시뮬레이션", "$4,000", "0.0%")
-    col2.metric("중기⭐ (실전 미러링)", "$7,000", "0.0%")
-    col3.metric("장기 시뮬레이션", "$7,000", "0.0%")
+    # --- 섹션 2: AI 3종 시뮬레이션 & 중기⭐ 실전 미러링 ---
+    st.subheader(f"🤖 AI 3종 시뮬레이션 ({market_label} 우량주 풀)")
+
+    sim_market = st.session_state["sim_data"][market_code]
+    cols = st.columns(3)
+    for idx, strat in enumerate(["단타", "중기⭐", "장기"]):
+        p = sim_market[strat]
+        # 보유 종목 평가액 계산 (단순화: 평단가 기준 표시, 추후 실시간 시세 연동 가능)
+        holdings_val = sum(h["qty"] * h["avg_price"] for h in p["holdings"].values())
+        total_val = p["cash"] + holdings_val
+        ret_pct = ((total_val - p["seed"]) / p["seed"]) * 100
+        val_str = f"{total_val:,.0f
