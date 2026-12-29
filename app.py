@@ -90,7 +90,7 @@ with st.sidebar:
                 except Exception as e:
                     st.error(f"테스트 실패: {e}")
 
-    # 테스트 결과 표 표시
+    # 테스트 결과 표시
     if st.session_state["ping_results"]:
         st.caption("⚡ 응답 속도 순위 (상위 모델부터 자동 사용)")
         for idx, r in enumerate(st.session_state["ping_results"], 1):
@@ -103,34 +103,39 @@ with st.sidebar:
     else:
         st.caption("현재 기본 우선순위 사용 중 (신호 테스트 버튼을 눌러보세요)")
 
-# 제미나이 기업 분석 함수 (속도순 자동 전환 + 실시간 웹 검색)
+# 제미나이 기업 분석 함수 (웹 검색 시도 → 429 할당량 초과 시 일반 모드로 자동 전환)
 def analyze_company(company_name: str, market: str, key: str):
     client = genai.Client(api_key=key)
     prompt = f"""
     너는 전문 주식 애널리스트야. 사용자가 '{market}' 시장의 '{company_name}'에 대해 물어봤어.
-    최신 웹 검색 정보를 바탕으로 아래 4가지 항목을 깔끔하게 한국어로 정리해 줘.
+    아래 4가지 항목을 깔끔하게 한국어로 정리해 줘.
     
     1. **기업 한 줄 요약**: 무엇으로 돈을 버는 회사인지 초보자도 이해하기 쉽게
     2. **주력 제품 및 서비스**: 핵심 매출원 2~3가지
-    3. **최근 핵심 이슈 (최근 1~3개월)**: 주가에 영향을 준 뉴스, 실적, 호재/악재 요약 (날짜 포함)
+    3. **최근 핵심 이슈**: 주가에 영향을 준 뉴스, 실적, 호재/악재 요약
     4. **우량주 체크**: 코스피200/코스닥150(국장) 또는 S&P500/나스닥100(미장) 해당 여부 및 변동성 주의 여부
     """
     
     errors = []
-    for model_name in st.session_state["model_priority"]:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())]
-                ),
-            )
-            return response.text, model_name
-        except Exception as e:
-            errors.append(f"[{model_name}] {e}")
-            continue
-            
+    # 1차 시도: 실시간 구글 검색 포함 / 2차 시도: 검색 제외(무료 키 안전 모드)
+    for use_search in [True, False]:
+        for model_name in st.session_state["model_priority"]:
+            try:
+                config = (
+                    types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+                    if use_search else None
+                )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                mode_tag = "🌐 웹 검색 포함" if use_search else "⚡ 기본 지식 모드"
+                return response.text, f"{model_name} ({mode_tag})"
+            except Exception as e:
+                errors.append(f"[{model_name}/검색:{use_search}] {e}")
+                continue
+                
     raise RuntimeError("모든 AI 모델 호출에 실패했습니다:\n" + "\n".join(errors))
 
 # 3. 최상위 탭 분리 (국장 / 미장)
@@ -147,7 +152,7 @@ with tab_kr:
         elif not kr_query:
             st.warning("종목명을 입력해 주세요.")
         else:
-            with st.spinner(f"'{kr_query}' 최신 정보를 검색하고 분석 중입니다..."):
+            with st.spinner(f"'{kr_query}' 정보를 분석 중입니다..."):
                 try:
                     result, used_model = analyze_company(kr_query, "한국 증시(코스피/코스닥)", api_key)
                     st.caption(f"✅ 응답 모델: `{used_model}`")
@@ -174,7 +179,7 @@ with tab_us:
         elif not us_query:
             st.warning("기업명이나 티커를 입력해 주세요.")
         else:
-            with st.spinner(f"'{us_query}' 최신 미국 증시 정보를 검색하고 분석 중입니다..."):
+            with st.spinner(f"'{us_query}' 미국 증시 정보를 분석 중입니다..."):
                 try:
                     result, used_model = analyze_company(us_query, "미국 증시(나스닥/뉴욕증시)", api_key)
                     st.caption(f"✅ 응답 모델: `{used_model}`")
