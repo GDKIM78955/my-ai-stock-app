@@ -55,6 +55,7 @@ if "model_priority" not in st.session_state:
 if "ping_results" not in st.session_state:
     st.session_state["ping_results"] = []
 
+
 def init_sim_state():
     if "sim_data" not in st.session_state:
         st.session_state["sim_data"] = {
@@ -71,6 +72,7 @@ def init_sim_state():
                 "logs": [],
             },
         }
+
 
 init_sim_state()
 
@@ -256,7 +258,6 @@ def run_ai_simulation_step(market_code: str, strategy: str, stock_name: str, tic
     """
 
     raw_text, used_model = call_gemini(prompt, key)
-    # JSON 부분만 안전하게 추출
     json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
     if not json_match:
         raise ValueError(f"AI 응답을 JSON으로 해석하지 못했습니다: {raw_text[:200]}")
@@ -265,7 +266,6 @@ def run_ai_simulation_step(market_code: str, strategy: str, stock_name: str, tic
     action = decision.get("action", "관망")
     alloc_pct = int(decision.get("allocation_pct", 0))
 
-    # 실제 가상 계좌 반영
     qty_traded = 0
     if action == "매수" and portfolio["cash"] >= current_price:
         budget = min(portfolio["cash"], portfolio["seed"] * (max(alloc_pct, 10) / 100.0))
@@ -342,9 +342,14 @@ with st.sidebar:
         st.caption("현재 기본 우선순위 사용 중")
 
 
+def format_price(value: float, currency: str) -> str:
+    if currency == "KRW":
+        return f"{value:,.0f}원"
+    return f"${value:,.2f}"
+
+
 # 공통 시장 화면 렌더링 함수
 def render_market_tab(market_code: str, market_label: str, placeholder: str, currency: str, universe: dict):
-    # --- 섹션 1: 기업 요약 & 실시간 이슈·주가 ---
     st.subheader(f"🔍 {market_label} 기업 요약 & 실시간 이슈·주가")
     query = st.text_input(placeholder, key=f"{market_code}_search")
 
@@ -362,8 +367,11 @@ def render_market_tab(market_code: str, market_label: str, placeholder: str, cur
                     last_close = hist["Close"].iloc[-1]
                     prev_close = hist["Close"].iloc[-2] if len(hist) > 1 else last_close
                     pct_change = ((last_close - prev_close) / prev_close) * 100
-                    price_str = f"{last_close:,.0f}원" if currency == "KRW" else f"${last_close:,.2f}"
-                    st.metric(f"📊 {query} ({ticker}) 최근 종가", price_str, f"{pct_change:+.2f}%")
+                    st.metric(
+                        f"📊 {query} ({ticker}) 최근 종가",
+                        format_price(last_close, currency),
+                        f"{pct_change:+.2f}%",
+                    )
                     st.line_chart(hist["Close"], height=230)
 
                 try:
@@ -379,16 +387,102 @@ def render_market_tab(market_code: str, market_label: str, placeholder: str, cur
                             st.markdown(f"- [{n['title']}]({n['link']})  \n  *{n['date']}*")
 
     st.divider()
-
-    # --- 섹션 2: AI 3종 시뮬레이션 & 중기⭐ 실전 미러링 ---
     st.subheader(f"🤖 AI 3종 시뮬레이션 ({market_label} 우량주 풀)")
 
     sim_market = st.session_state["sim_data"][market_code]
     cols = st.columns(3)
     for idx, strat in enumerate(["단타", "중기⭐", "장기"]):
         p = sim_market[strat]
-        # 보유 종목 평가액 계산 (단순화: 평단가 기준 표시, 추후 실시간 시세 연동 가능)
         holdings_val = sum(h["qty"] * h["avg_price"] for h in p["holdings"].values())
         total_val = p["cash"] + holdings_val
         ret_pct = ((total_val - p["seed"]) / p["seed"]) * 100
-        val_str = f"{total_val:,.0f
+        label_suffix = " (실전 미러링 대상)" if strat == "중기⭐" else ""
+        cols[idx].metric(
+            label=f"{strat}{label_suffix}",
+            value=format_price(total_val, currency),
+            delta=f"{ret_pct:+.2f}% (보유 {len(p['holdings'])}종목)",
+        )
+
+    with st.container(border=True):
+        st.markdown("#### ⚡ AI 매매 판단 실행 (실제 현재가 + 최신 뉴스 기반)")
+        c1, c2, c3 = st.columns([1.2, 1.5, 1])
+        sel_strategy = c1.selectbox("전략 선택", ["중기⭐", "단타", "장기"], key=f"{market_code}_strat")
+        sel_stock = c2.selectbox("우량주 대상 선택", list(universe.keys()), key=f"{market_code}_stock")
+        run_btn = c3.button("🤖 AI 매매 판단 & 기록", key=f"{market_code}_sim_run", type="primary", use_container_width=True)
+
+        if run_btn:
+            if not api_key:
+                st.error("왼쪽 사이드바에 Gemini API 키를 먼저 입력해 주세요.")
+            else:
+                with st.spinner(f"[{sel_strategy}] '{sel_stock}' 실제 주가와 뉴스를 분석해 매매 판단 중..."):
+                    try:
+                        entry = run_ai_simulation_step(
+                            market_code, sel_strategy, sel_stock, universe[sel_stock], api_key
+                        )
+                        st.success(f"✅ 판단 완료: **{entry['판단']}** ({entry['종목']} / {format_price(entry['단가'], currency)})")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"시뮬레이션 오류: {e}")
+
+    logs = sim_market["logs"]
+    if logs:
+        st.markdown("#### ⭐ 상세 매매 브리핑 & 실전 미러링 체크")
+        for i, log in enumerate(logs):
+            is_mid = log["전략"] == "중기⭐"
+            badge = "⭐ [중기 실전 미러링]" if is_mid else f"[{log['전략']}]"
+            action_icon = "🟢" if "매수" in log["판단"] else ("🔴" if "매도" in log["판단"] else "⚪")
+            price_fmt = format_price(log["단가"], currency)
+            target_fmt = format_price(log["목표가"], currency)
+            stop_fmt = format_price(log["손절가"], currency)
+
+            with st.expander(f"{action_icon} {badge} {log['종목']} — {log['판단']} ({price_fmt}, {log['일시']})", expanded=(i == 0)):
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("실제 기준가", price_fmt)
+                m2.metric("추천 비중 / 수량", f"{log['비중(%)']}% ({log['수량']}주)")
+                m3.metric("🎯 목표가", target_fmt)
+                m4.metric("🛡️ 손절가", stop_fmt)
+
+                st.markdown(f"**📌 진입/청산 근거 (왜 지금인가?):**\n> {log['진입_청산_사유']}")
+                st.markdown(f"**⚠️ 리스크 요인 (반론 체크):**\n> {log['리스크_요인']}")
+
+                if is_mid:
+                    checked = st.checkbox(
+                        "✅ 내 실제 계좌에도 동일하게 따라 투자함 (실전 미러링 완료)",
+                        value=log["실전미러링"],
+                        key=f"mirror_{market_code}_{i}",
+                    )
+                    log["실전미러링"] = checked
+
+        df_logs = pd.DataFrame(logs)
+        csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            label=f"📥 {market_label} AI 매매 일지 CSV 다운로드",
+            data=csv_data,
+            file_name=f"ai_stock_logs_{market_code}_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+            key=f"dl_{market_code}",
+        )
+    else:
+        st.info("위에서 전략과 우량주를 선택하고 **'🤖 AI 매매 판단 & 기록'** 버튼을 누르면 상세 브리핑이 이곳에 쌓입니다.")
+
+
+# 3. 최상위 탭 분리 (국장 / 미장)
+tab_kr, tab_us = st.tabs(["🇰🇷 국장 (KR)", "🇺🇸 미장 (US)"])
+
+with tab_kr:
+    render_market_tab(
+        market_code="KR",
+        market_label="국장(코스피/코스닥)",
+        placeholder="종목명 또는 6자리 코드 입력 (예: 삼성전자, 한화에어로스페이스, 005930)",
+        currency="KRW",
+        universe=KR_UNIVERSE,
+    )
+
+with tab_us:
+    render_market_tab(
+        market_code="US",
+        market_label="미장(나스닥/뉴욕증시)",
+        placeholder="영문 티커 또는 기업명 입력 (예: NVDA, AAPL, TSLA)",
+        currency="USD",
+        universe=US_UNIVERSE,
+    )
