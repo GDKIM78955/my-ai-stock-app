@@ -1,3 +1,5 @@
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -8,28 +10,100 @@ st.set_page_config(page_title="나만의 AI 주식 비서", page_icon="📈", la
 st.title("📈 나만의 AI 주식 분석 & 시뮬레이션")
 st.caption("국장(코스피200+코스닥150) / 미장(S&P500+나스닥100) 우량주 기반")
 
-# ⭐ AI 모델 우선순위 리스트 (위에서부터 순서대로 시도, 실패 시 다음 모델로 자동 전환)
-MODEL_PRIORITY = [
+# 기본 우선순위 (신호 테스트 전 초기값)
+DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.0-flash",
     "gemini-2.5-pro",
 ]
 
-# 2. 사이드바: Gemini API 키 설정
+if "model_priority" not in st.session_state:
+    st.session_state["model_priority"] = DEFAULT_MODELS
+if "ping_results" not in st.session_state:
+    st.session_state["ping_results"] = []
+
+# ⭐ 단일 모델 신호(응답 속도) 테스트 함수
+def ping_single_model(model_name: str, key: str):
+    start = time.time()
+    try:
+        client = genai.Client(api_key=key)
+        client.models.generate_content(model=model_name, contents="hi")
+        elapsed = round(time.time() - start, 2)
+        return {"model": model_name, "status": "🟢 성공", "time": elapsed}
+    except Exception:
+        return {"model": model_name, "status": "🔴 실패", "time": 999.0}
+
+# ⭐ 사용 가능한 전체 제미나이 모델 병렬 신호 테스트
+def run_all_models_ping(key: str):
+    client = genai.Client(api_key=key)
+    candidates = []
+    
+    # API 키로 조회 가능한 모든 제미나이 텍스트 모델 수집
+    for m in client.models.list():
+        name = m.name.replace("models/", "")
+        actions = getattr(m, "supported_actions", []) or []
+        if (
+            "gemini" in name.lower()
+            and "generateContent" in actions
+            and not any(x in name.lower() for x in ["embedding", "imagen", "veo", "tts", "audio"])
+        ):
+            candidates.append(name)
+
+    results = []
+    # 최대 10개씩 동시에 핑을 날려 몇 초 만에 전체 완료
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        futures = {executor.submit(ping_single_model, m, key): m for m in candidates}
+        for future in as_completed(futures):
+            results.append(future.result())
+
+    # 응답 속도(time)가 빠른 순서대로 정렬
+    results.sort(key=lambda x: x["time"])
+    return results
+
+# 2. 사이드바: API 키 & 신호 테스트 버튼
 with st.sidebar:
-    st.header("⚙️ 설정")
+    st.header("⚙️ 설정 & AI 신호 테스트")
     api_key = st.secrets.get("GEMINI_API_KEY", "") if "GEMINI_API_KEY" in st.secrets else ""
     if not api_key:
-        api_key = st.text_input("Gemini API 키 입력", type="password", help="Google AI Studio에서 발급받은 키를 입력하세요.")
+        api_key = st.text_input("Gemini API 키 입력", type="password")
     else:
-        st.success("API 키가 안전하게 연결되었습니다.")
-    
-    st.caption("현재 적용된 AI 우선순위:")
-    for idx, m in enumerate(MODEL_PRIORITY, 1):
-        st.caption(f"{idx}. `{m}`")
+        st.success("API 키 연결됨")
 
-# 제미나이 기업 분석 함수 (우선순위 자동 전환 + 실시간 구글 검색)
+    st.divider()
+    if st.button("📡 전체 AI 모델 신호 테스트", use_container_width=True, type="primary"):
+        if not api_key:
+            st.error("API 키를 먼저 입력해 주세요.")
+        else:
+            with st.spinner("사용 가능한 모든 제미나이 모델에 신호를 보내는 중..."):
+                try:
+                    ping_res = run_all_models_ping(api_key)
+                    st.session_state["ping_results"] = ping_res
+                    
+                    # 성공한 모델만 빠른 순으로 우선순위 자동 교체
+                    working = [r["model"] for r in ping_res if r["status"] == "🟢 성공"]
+                    if working:
+                        st.session_state["model_priority"] = working
+                        st.success(f"총 {len(working)}개 모델 응답 확인! 속도순으로 적용되었습니다.")
+                    else:
+                        st.warning("응답한 모델이 없습니다. API 키나 할당량을 확인해 주세요.")
+                except Exception as e:
+                    st.error(f"테스트 실패: {e}")
+
+    # 테스트 결과 표 표시
+    if st.session_state["ping_results"]:
+        st.caption("⚡ 응답 속도 순위 (상위 모델부터 자동 사용)")
+        for idx, r in enumerate(st.session_state["ping_results"], 1):
+            if r["status"] == "🟢 성공":
+                st.caption(f"{idx}. 🟢 `{r['model']}` ({r['time']}초)")
+        
+        failed_cnt = sum(1 for r in st.session_state["ping_results"] if r["status"] == "🔴 실패")
+        if failed_cnt > 0:
+            st.caption(f"(응답 불가/만료 모델 {failed_cnt}개 제외됨)")
+    else:
+        st.caption("현재 기본 우선순위 사용 중 (신호 테스트 버튼을 눌러보세요)")
+
+# 제미나이 기업 분석 함수 (속도순 자동 전환 + 실시간 웹 검색)
 def analyze_company(company_name: str, market: str, key: str):
     client = genai.Client(api_key=key)
     prompt = f"""
@@ -43,7 +117,7 @@ def analyze_company(company_name: str, market: str, key: str):
     """
     
     errors = []
-    for model_name in MODEL_PRIORITY:
+    for model_name in st.session_state["model_priority"]:
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -57,7 +131,6 @@ def analyze_company(company_name: str, market: str, key: str):
             errors.append(f"[{model_name}] {e}")
             continue
             
-    # 모든 모델이 실패했을 때만 에러 발생
     raise RuntimeError("모든 AI 모델 호출에 실패했습니다:\n" + "\n".join(errors))
 
 # 3. 최상위 탭 분리 (국장 / 미장)
